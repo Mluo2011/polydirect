@@ -302,6 +302,7 @@ pub struct PolyDeskDesktop {
     grid_stake_inputs: HashMap<String, String>,
     crypto_open_prices: HashMap<String, f64>,
     crypto_open_fetching: HashSet<String>,
+    crypto_open_last_try: HashMap<String, Instant>,
     auto_next_round: bool,
     last_rollover_cond: Option<String>,
     start_slug_pending: Option<String>,
@@ -518,6 +519,7 @@ impl PolyDeskDesktop {
             grid_stake_inputs: HashMap::new(),
             crypto_open_prices: HashMap::new(),
             crypto_open_fetching: HashSet::new(),
+            crypto_open_last_try: HashMap::new(),
             auto_next_round: false,
             last_rollover_cond: None,
             start_slug_pending: std::env::var("POLYDIRECT_START_SLUG")
@@ -1012,19 +1014,32 @@ impl PolyDeskDesktop {
             return;
         }
         let step_secs = i64::from(info.interval_mins) * 60;
-        let start_iso = m.event_start_time.clone().or_else(|| {
-            info.slot_ts
-                .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
-                .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-        });
-        let end_iso = m.end_date.clone().or_else(|| {
-            info.slot_ts
-                .and_then(|s| chrono::DateTime::from_timestamp(s + step_secs, 0))
-                .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-        });
+        if let Some(slot_ts) = info.slot_ts
+            && chrono::Utc::now().timestamp() < slot_ts
+        {
+            return;
+        }
+        if self
+            .crypto_open_last_try
+            .get(&m.condition_id)
+            .is_some_and(|t0| t0.elapsed() < Duration::from_secs(4))
+        {
+            return;
+        }
+        let start_iso = info
+            .slot_ts
+            .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+            .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .or_else(|| m.event_start_time.clone());
+        let end_iso = info
+            .slot_ts
+            .and_then(|s| chrono::DateTime::from_timestamp(s + step_secs, 0))
+            .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .or_else(|| m.end_date.clone());
         let (Some(start_iso), Some(end_iso)) = (start_iso, end_iso) else {
             return;
         };
+        self.crypto_open_last_try.insert(m.condition_id.clone(), Instant::now());
         self.crypto_open_fetching.insert(m.condition_id.clone());
         let core = self.core.clone();
         let tx = self.tx.clone();
@@ -1242,6 +1257,15 @@ impl PolyDeskDesktop {
             .and_then(extract_short_timeframe_info);
         let is_short_tf = stf_info.is_some();
         let slot_start_ts = stf_info.and_then(|i| i.slot_ts);
+        let cond_id = self
+            .active_market
+            .as_ref()
+            .map(|m| m.condition_id.clone())
+            .unwrap_or_default();
+        let is_binary = self
+            .active_market
+            .as_ref()
+            .is_some_and(|m| m.token_ids.len() == 2);
         let iv = if is_short_tf && self.short_chart_view != ShortChartView::Shares {
             "1h"
         } else {
@@ -1252,10 +1276,18 @@ impl PolyDeskDesktop {
             let result = if let Some(st) = slot_start_ts
                 && iv == "1h"
             {
-                core.market_client
-                    .fetch_price_history_since(&tok, st - 60, 1)
-                    .await
-                    .map_err(|e| e.to_string())
+                let (ph_res, tr_res) = tokio::join!(
+                    core.market_client.fetch_price_history_since(&tok, st - 60, 1),
+                    core.market_client.fetch_slot_trade_history(&cond_id, &tok, is_binary, st - 60),
+                );
+                match (ph_res, tr_res) {
+                    (Ok(coarse), Ok(trades)) => {
+                        Ok(polydesk::market::merge_slot_share_history(coarse, trades))
+                    }
+                    (Ok(coarse), Err(_)) => Ok(coarse),
+                    (Err(_), Ok(trades)) if !trades.is_empty() => Ok(trades),
+                    (Err(e), _) => Err(e.to_string()),
+                }
             } else {
                 core.market_client
                     .fetch_price_history(&tok, iv, fid)
@@ -2491,45 +2523,59 @@ impl PolyDeskDesktop {
         );
 
         if let Some(aid) = self.active_asset_id()
-            && let Some((best_b, best_a, Some(mid))) = self.core.feed.get_top_of_book(aid)
+            && let Some((best_b, best_a, mid_opt, last_trade)) = self.core.feed.get_live_price(aid)
         {
-            let spread_ok = best_b.zip(best_a).is_none_or(|(b, a)| (a - b) <= 0.18);
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            let live_tick_ms = self.live_tick_ms.clamp(50, 1000) as i64;
-            let push_live = (0.001..=0.999).contains(&mid)
-                && spread_ok
-                && self.share_live_ticks.last().is_none_or(|&(lt, lp)| {
-                    now_ms - lt >= live_tick_ms || (mid - lp).abs() > 1e-6
-                });
-            if push_live {
-                self.share_live_ticks.push((now_ms, mid));
-                let cutoff = now_ms - polydesk::oracle_feed::ORACLE_BUFFER_WINDOW_MS;
-                while self.share_live_ticks.first().is_some_and(|&(t, _)| t < cutoff) {
-                    self.share_live_ticks.remove(0);
+            let spread_ok = best_b.zip(best_a).is_none_or(|(b, a)| (a - b) <= 0.50);
+            let live_mid = if spread_ok {
+                mid_opt.or(last_trade)
+            } else {
+                last_trade.or(mid_opt)
+            };
+            if let Some(mid) = live_mid {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let live_tick_ms = self.live_tick_ms.clamp(50, 1000) as i64;
+                let push_live = (0.001..=0.999).contains(&mid)
+                    && self.share_live_ticks.last().is_none_or(|&(lt, lp)| {
+                        now_ms - lt >= live_tick_ms || (mid - lp).abs() > 1e-6
+                    });
+                if push_live {
+                    self.share_live_ticks.push((now_ms, mid));
+                    let cutoff = now_ms - polydesk::oracle_feed::ORACLE_BUFFER_WINDOW_MS;
+                    while self.share_live_ticks.first().is_some_and(|&(t, _)| t < cutoff) {
+                        self.share_live_ticks.remove(0);
+                    }
+                    if self.share_live_ticks.len() > 2000 {
+                        let excess = self.share_live_ticks.len() - 2000;
+                        self.share_live_ticks.drain(0..excess);
+                    }
                 }
-                if self.share_live_ticks.len() > 2000 {
-                    let excess = self.share_live_ticks.len() - 2000;
-                    self.share_live_ticks.drain(0..excess);
+                if let Some(last) = self.history.last_mut() {
+                    let now_sec = now_ms / 1000;
+                    let is_short_tf = self
+                        .active_market
+                        .as_ref()
+                        .and_then(extract_short_timeframe_info)
+                        .is_some();
+                    let bucket_secs = if is_short_tf {
+                        self.short_chart_bucket_secs.clamp(1, 10)
+                    } else {
+                        60
+                    };
+                    if now_sec - last.t < bucket_secs {
+                        last.p = mid;
+                    } else {
+                        self.history.push(PricePoint { t: now_sec, p: mid });
+                    }
                 }
             }
-            if let Some(last) = self.history.last_mut() {
-                let now_sec = now_ms / 1000;
-                let is_short_tf = self
-                    .active_market
-                    .as_ref()
-                    .and_then(extract_short_timeframe_info)
-                    .is_some();
-                let bucket_secs = if is_short_tf {
-                    self.short_chart_bucket_secs.clamp(1, 10)
-                } else {
-                    60
-                };
-                if now_sec - last.t < bucket_secs {
-                    last.p = mid;
-                } else {
-                    self.history.push(PricePoint { t: now_sec, p: mid });
-                }
-            }
+        }
+
+        if let Some(active_m) = self.active_market.clone()
+            && extract_short_timeframe_info(&active_m).is_some()
+            && !self.crypto_open_prices.contains_key(&active_m.condition_id)
+            && !self.crypto_open_fetching.contains(&active_m.condition_id)
+        {
+            self.maybe_fetch_open_price(&active_m);
         }
 
         if self.last_account_poll.elapsed() > Duration::from_secs(3) {
@@ -4242,7 +4288,9 @@ impl eframe::App for PolyDeskDesktop {
                     {
                         auto_rollover = true;
                     }
-                    let is_stale = oracle_snap.as_ref().is_none_or(|s| s.stale);
+                    let cl_stale = oracle_snap.as_ref().is_none_or(|s| s.stale);
+                    let has_live_fast = oracle_snap.as_ref().is_some_and(|s| s.fast_spot.is_some());
+                    let feed_dead = cl_stale && !has_live_fast;
 
                     pal.surface_card()
                         .inner_margin(Margin::symmetric(14, 10))
@@ -4256,14 +4304,16 @@ impl eframe::App for PolyDeskDesktop {
 
                                 let (spot_txt, spot_col, hero_btc) = match oracle_snap.as_ref() {
                                     Some(s) => {
-                                        let px = if self.primary_btc_live_lead && !is_stale {
+                                        let px = if self.primary_btc_live_lead {
                                             s.fast_spot.unwrap_or(s.spot)
-                                        } else {
+                                        } else if !cl_stale {
                                             s.spot
+                                        } else {
+                                            s.fast_spot.unwrap_or(s.spot)
                                         };
                                         (
                                             format_oracle_usd(px),
-                                            if is_stale && !self.primary_btc_live_lead {
+                                            if feed_dead {
                                                 pal.text_muted
                                             } else {
                                                 match beat_opt {
@@ -4282,14 +4332,14 @@ impl eframe::App for PolyDeskDesktop {
                                 if let (Some(px), Some(b)) = (hero_btc, beat_opt) {
                                     let diff = px - b;
                                     let pct = if b.abs() > f64::EPSILON { diff / b * 100.0 } else { 0.0 };
-                                    let dcol = if is_stale {
+                                    let dcol = if feed_dead {
                                         pal.text_muted
                                     } else if diff >= 0.0 {
                                         pal.green_text
                                     } else {
                                         pal.red_text
                                     };
-                                    let dfill = if is_stale {
+                                    let dfill = if feed_dead {
                                         pal.bg_sub
                                     } else {
                                         ThemePalette::tint(if diff >= 0.0 { pal.green } else { pal.red }, if pal.light { 22 } else { 26 })
@@ -4385,7 +4435,7 @@ impl eframe::App for PolyDeskDesktop {
 
                                 v_hairline(ui, pal, 24.0);
 
-                                let (tw_val, tw_col) = if is_stale {
+                                let (tw_val, tw_col) = if feed_dead {
                                     (
                                         oracle_snap
                                             .as_ref()
@@ -4409,11 +4459,15 @@ impl eframe::App for PolyDeskDesktop {
                                     && let Some(ref s) = oracle_snap
                                 {
                                     v_hairline(ui, pal, 24.0);
-                                    draw_metric(ui, "CL SETTLE", format_oracle_usd(s.spot), pal.blue);
+                                    if cl_stale && has_live_fast {
+                                        draw_metric(ui, "CL SETTLE", "—".into(), pal.text_muted);
+                                    } else {
+                                        draw_metric(ui, "CL SETTLE", format_oracle_usd(s.spot), pal.blue);
+                                    }
                                 }
 
                                 if let Some(ref s) = oracle_snap
-                                    && !is_stale
+                                    && !feed_dead
                                     && let Some(bm) = s.binance_mid
                                     && ui.available_width() > 290.0
                                 {
@@ -4553,12 +4607,21 @@ impl eframe::App for PolyDeskDesktop {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
+                    let coin_up = stf
+                        .as_ref()
+                        .map(|i| i.coin.to_ascii_uppercase())
+                        .unwrap_or_else(|| "BTC".to_string());
+                    let live_lbl = if l == Lang::Zh {
+                        format!("实时 {coin_up}")
+                    } else {
+                        format!("Live {coin_up}")
+                    };
                     let live_tip = tr(
                         l,
                         "Live Binance USD-M Futures price calibrated to Chainlink USD (~80–100ms). Moves in real time with share odds; green above Target Price, red below.",
                         "基于币安 USD-M 合约的零延迟校准实时币价（约 80–100ms），与份额同步波动；高于目标价显示绿色，低于显示红色。",
                     );
-                    draw_line_key_chip(ui, pal, pal.green, false, tr(l, "Live BTC", "实时币价"), live_tip, None);
+                    draw_line_key_chip(ui, pal, pal.green, false, &live_lbl, live_tip, None);
 
                     let beat_tip = tr(
                         l,
@@ -4781,42 +4844,65 @@ impl eframe::App for PolyDeskDesktop {
                     share_timeline_ms.extend_from_slice(&self.share_live_ticks);
                 }
 
-                let data_owned = snap.as_ref().map(|s| OracleChartData {
-                    symbol: &s.symbol,
-                    samples: &s.history,
-                    fast_samples: &s.fast_history,
-                    fast_spot: s.fast_spot,
-                    fast_wire_lag_ms: s.fast_wire_lag_ms,
-                    now_ms: sync_max_t,
-                    window_ms,
-                    primary_live_lead: self.primary_btc_live_lead,
-                    twap_60s: Some(s.twap_60s),
-                    price_to_beat: beat,
-                    stale: s.stale,
-                    last_timestamp_ms: s.last_timestamp_ms,
-                    show_twap: self.show_oracle_twap,
-                    show_fast_lead: self.show_oracle_fast_lead,
-                    show_cl_ref: self.show_oracle_cl_ref,
-                    show_lag: self.show_oracle_lag_badge,
-                    share_overlay: if self.short_chart_view == ShortChartView::Overlay {
-                        Some(ShareOverlayData {
-                            label: &oname,
-                            samples_ms: &share_timeline_ms,
-                            latest_price: live_px,
-                            odds_fmt: self.odds_fmt,
-                            tick_size: tick_sz,
-                        })
-                    } else {
-                        None
+                let empty_samples: &[(i64, f64)] = &[];
+                let share_overlay = if self.short_chart_view == ShortChartView::Overlay {
+                    Some(ShareOverlayData {
+                        label: &oname,
+                        samples_ms: &share_timeline_ms,
+                        latest_price: live_px,
+                        odds_fmt: self.odds_fmt,
+                        tick_size: tick_sz,
+                    })
+                } else {
+                    None
+                };
+                let data_owned = match snap.as_ref() {
+                    Some(s) => OracleChartData {
+                        symbol: &s.symbol,
+                        samples: &s.history,
+                        fast_samples: &s.fast_history,
+                        fast_spot: s.fast_spot,
+                        fast_wire_lag_ms: s.fast_wire_lag_ms,
+                        now_ms: sync_max_t,
+                        window_ms,
+                        primary_live_lead: self.primary_btc_live_lead,
+                        twap_60s: Some(s.twap_60s),
+                        price_to_beat: beat,
+                        stale: s.stale,
+                        last_timestamp_ms: s.last_timestamp_ms,
+                        show_twap: self.show_oracle_twap,
+                        show_fast_lead: self.show_oracle_fast_lead,
+                        show_cl_ref: self.show_oracle_cl_ref,
+                        show_lag: self.show_oracle_lag_badge,
+                        share_overlay,
                     },
-                });
+                    None => OracleChartData {
+                        symbol: &info.chainlink_symbol,
+                        samples: empty_samples,
+                        fast_samples: empty_samples,
+                        fast_spot: None,
+                        fast_wire_lag_ms: None,
+                        now_ms: sync_max_t,
+                        window_ms,
+                        primary_live_lead: self.primary_btc_live_lead,
+                        twap_60s: None,
+                        price_to_beat: beat,
+                        stale: true,
+                        last_timestamp_ms: 0,
+                        show_twap: self.show_oracle_twap,
+                        show_fast_lead: self.show_oracle_fast_lead,
+                        show_cl_ref: self.show_oracle_cl_ref,
+                        show_lag: self.show_oracle_lag_badge,
+                        share_overlay,
+                    },
+                };
 
                 match self.short_chart_view {
                     ShortChartView::Both => {
                         let gap = 6.0;
                         let share_h = ((chart_h - gap) * 0.34).floor().clamp(96.0, 165.0);
                         let oracle_h = (chart_h - gap - share_h).max(145.0);
-                        draw_oracle_chart(ui, l, pal, data_owned.as_ref(), &mut self.oracle_chart_state, oracle_h);
+                        draw_oracle_chart(ui, l, pal, Some(&data_owned), &mut self.oracle_chart_state, oracle_h);
                         ui.add_space(gap);
 
                         let share_badge = format!("{} · {} {}", tr(l, "SHARES", "份额"), oname, hero_odds);
@@ -4838,7 +4924,7 @@ impl eframe::App for PolyDeskDesktop {
                         );
                     }
                     ShortChartView::Overlay | ShortChartView::Spot => {
-                        draw_oracle_chart(ui, l, pal, data_owned.as_ref(), &mut self.oracle_chart_state, chart_h);
+                        draw_oracle_chart(ui, l, pal, Some(&data_owned), &mut self.oracle_chart_state, chart_h);
                     }
                     ShortChartView::Shares => {
                         draw_price_chart(

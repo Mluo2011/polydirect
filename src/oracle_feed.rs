@@ -36,6 +36,7 @@ pub const SUPPORTED_CHAINLINK_SYMBOLS: &[&str] = &[
     "doge/usd",
     "bnb/usd",
     "hype/usd",
+    "zec/usd",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -538,22 +539,38 @@ impl OracleFeed {
         };
         let fut_fresh = binance.filter(|(_, ts)| is_fresh(*ts));
         let spot_fresh = spot.filter(|(_, ts)| is_fresh(*ts));
-        let (fast_spot, fast_ts_ms, using_spot) = match (fut_fresh, spot_fresh) {
-            (Some((bp, ts)), _) => {
-                let adjusted = basis_opt.map(|b| bp + b).unwrap_or(bp);
-                (
-                    (adjusted.is_finite() && adjusted > 0.0).then_some(adjusted),
+        let fut_hist_last = self
+            .binance_raw_history
+            .get(&sym)
+            .and_then(|q| q.back().map(|s| (s.price, s.timestamp_ms)));
+        let spot_hist_last = self
+            .spot_raw_history
+            .get(&sym)
+            .and_then(|q| q.back().map(|s| (s.price, s.timestamp_ms)));
+        let (fast_spot, fast_ts_ms, using_spot, hist_fallback) =
+            match (fut_fresh, spot_fresh, fut_hist_last, spot_hist_last) {
+                (Some((bp, ts)), _, _, _) => {
+                    let adjusted = basis_opt.map(|b| bp + b).unwrap_or(bp);
+                    (
+                        (adjusted.is_finite() && adjusted > 0.0).then_some(adjusted),
+                        Some(ts),
+                        false,
+                        None,
+                    )
+                }
+                (None, Some((sp, ts)), _, _) => (
+                    (sp.is_finite() && sp > 0.0).then_some(sp),
                     Some(ts),
-                    false,
-                )
-            }
-            (None, Some((sp, ts))) => (
-                (sp.is_finite() && sp > 0.0).then_some(sp),
-                Some(ts),
-                true,
-            ),
-            (None, None) => (None, None, false),
-        };
+                    true,
+                    None,
+                ),
+                (None, None, Some((bp, ts)), _) => {
+                    let adjusted = basis_opt.map(|b| bp + b).unwrap_or(bp);
+                    (None, None, false, Some((adjusted, ts)))
+                }
+                (None, None, None, Some((sp, ts))) => (None, None, true, Some((sp, ts))),
+                (None, None, None, None) => (None, None, false, None),
+            };
         // ---- memoized history vectors -------------------------------------------------
         // Version is a cheap, order-sensitive fingerprint of the selected series + basis.
         let cl_version = self
@@ -652,14 +669,23 @@ impl OracleFeed {
             });
         }
         let _ = &history;
-        let (bp, bt) = binance.or(spot)?;
+        let (bp, bt) = binance
+            .map(|(p, t)| (basis_opt.map(|b| p + b).unwrap_or(p), t))
+            .or(spot)
+            .or(hist_fallback)?;
         let anchor = fast_spot.unwrap_or(bp);
+        let twap_60s = active_fast_hist
+            .get(&sym)
+            .and_then(|q| compute_twap_60s(&q, now_ms))
+            .map(|t| if using_spot { t } else { t + basis_opt.unwrap_or(0.0) })
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .unwrap_or(anchor);
         Some(OracleSnapshot {
             symbol: sym.clone(),
             // No Chainlink data yet: report the same basis-adjusted fast price that the
             // chart draws, so the label and the series never disagree.
             spot: anchor,
-            twap_60s: anchor,
+            twap_60s,
             last_timestamp_ms: bt,
             stale: true,
             binance_mid: Some(bp),
@@ -712,6 +738,7 @@ fn binance_to_chainlink_symbol(sym: &str) -> Option<&'static str> {
         "dogeusdt" => Some("doge/usd"),
         "bnbusdt" => Some("bnb/usd"),
         "hypeusdt" => Some("hype/usd"),
+        "zecusdt" => Some("zec/usd"),
         _ => None,
     }
 }
@@ -724,6 +751,8 @@ fn chainlink_to_binance_symbol(sym: &str) -> Option<&'static str> {
         "xrp/usd" => Some("XRPUSDT"),
         "doge/usd" => Some("DOGEUSDT"),
         "bnb/usd" => Some("BNBUSDT"),
+        "hype/usd" => Some("HYPEUSDT"),
+        "zec/usd" => Some("ZECUSDT"),
         _ => None,
     }
 }
@@ -745,7 +774,7 @@ async fn run_oracle_coordinator(
                 let f1 = feed.clone();
                 chainlink_task = Some(tokio::spawn(run_chainlink_loop(f1)));
             }
-            let mut want_streams: Vec<String> = watched
+            let mut want_streams: Vec<String> = SUPPORTED_CHAINLINK_SYMBOLS
                 .iter()
                 .filter_map(|s| {
                     chainlink_to_binance_symbol(s)
@@ -1427,5 +1456,27 @@ mod tests {
         assert!(snap.fast_history[0].0 < snap.fast_history[1].0);
         assert!(snap.fast_history[1].0 < snap.fast_history[2].0);
         assert!(feed.spot_raw_history.get("btc/usd").is_none());
+    }
+
+    #[test]
+    fn hype_symbol_is_mapped_and_backfill_produces_snapshot_without_ws_tick() {
+        assert_eq!(chainlink_to_binance_symbol("hype/usd"), Some("HYPEUSDT"));
+        assert_eq!(binance_to_chainlink_symbol("HYPEUSDT"), Some("hype/usd"));
+        assert_eq!(chainlink_to_binance_symbol("zec/usd"), Some("ZECUSDT"));
+        assert_eq!(binance_to_chainlink_symbol("ZECUSDT"), Some("zec/usd"));
+
+        let feed = OracleFeed::new_detached();
+        let now_ms = Utc::now().timestamp_millis();
+        feed.merge_futures_backfill(
+            "hype/usd",
+            vec![
+                OracleSample { timestamp_ms: now_ms - 5_000, price: 68.10 },
+                OracleSample { timestamp_ms: now_ms - 1_000, price: 68.34 },
+            ],
+        );
+
+        let snap = feed.snapshot_at("hype/usd", now_ms).expect("snapshot from backfill");
+        assert!((snap.spot - 68.34).abs() < 1e-9);
+        assert_eq!(snap.fast_history.len(), 2);
     }
 }

@@ -204,6 +204,40 @@ impl FastOrderBook {
         self.sequence = self.sequence.wrapping_add(1);
     }
 
+    /// Reconcile local L2 top-of-book against authoritative `best_bid` / `best_ask`
+    /// hints by pruning strictly crossed or stale ghost levels outside the reported BBO.
+    pub fn reconcile_top_of_book(
+        &mut self,
+        best_bid: Option<f64>,
+        best_ask: Option<f64>,
+        timestamp_ms: i64,
+    ) -> bool {
+        let mut modified = false;
+        if let Some(bb) = best_bid.and_then(price_to_tick)
+            && let Some(cur) = self.best_bid_tick
+            && cur > bb
+        {
+            self.bids[(bb + 1)..=cur].fill(0);
+            self.best_bid_tick = (1..=bb).rev().find(|&i| self.bids[i] > 0);
+            modified = true;
+        }
+        if let Some(ba) = best_ask.and_then(price_to_tick)
+            && let Some(cur) = self.best_ask_tick
+            && cur < ba
+        {
+            self.asks[cur..ba].fill(0);
+            self.best_ask_tick = (ba..MAX_TICK).find(|&i| self.asks[i] > 0);
+            modified = true;
+        }
+        if modified {
+            if timestamp_ms > 0 {
+                self.last_timestamp_ms = timestamp_ms;
+            }
+            self.sequence = self.sequence.wrapping_add(1);
+        }
+        modified
+    }
+
     pub fn best_bid(&self) -> Option<f64> {
         self.best_bid_tick.map(tick_to_price)
     }
@@ -544,5 +578,23 @@ mod tests {
         assert_eq!(top.timestamp_ms, full.timestamp_ms);
         assert!(top.bids.is_empty());
         assert!(top.asks.is_empty());
+    }
+
+    #[test]
+    fn reconcile_top_of_book_prunes_stale_ghost_levels() {
+        let mut book = FastOrderBook::new("1".into(), "0xabc".into(), 0.01);
+        book.apply_snapshot(
+            &[(0.62, 50.0), (0.60, 100.0), (0.58, 200.0)],
+            &[(0.64, 40.0), (0.66, 80.0), (0.70, 150.0)],
+            1000,
+            None,
+        );
+        assert!(book.reconcile_top_of_book(Some(0.60), Some(0.66), 1050));
+        assert_eq!(book.best_bid(), Some(0.60));
+        assert_eq!(book.best_ask(), Some(0.66));
+        assert_eq!(book.last_timestamp_ms, 1050);
+
+        // Second identical call is a no-op
+        assert!(!book.reconcile_top_of_book(Some(0.60), Some(0.66), 1060));
     }
 }

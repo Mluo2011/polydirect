@@ -10,11 +10,11 @@ Pure native local apps sharing one ultra-low-latency Rust CLOB V2 engine across 
 
 > **Try without downloading:** Open the live 500-market Polymarket spread & L2 orderbook scanner directly in your browser at **[polydirect.appdeck.org](https://polydirect.appdeck.org)**.
 
-![PolyDirect v0.3.2 Native Terminal](assets/polydirect-preview.png)
+![PolyDirect v0.3.3 Native Terminal](assets/polydirect-preview.png)
 
 ---
 
-## Key Features (`v0.3.2`)
+## Key Features (`v0.3.3`)
 
 - **5m / 15m Chainlink & BTC Futures Overlay:** Track live Chainlink spot vs **Price to Beat**, 60s TWAP, Binance USD-M Futures reference, and countdown bar with 1-click **Next → / Auto** rollover and **5m 4-Up** (BTC/ETH/SOL/XRP) split grid.
 - **1-Click L2 Price Ladder (DOM) & Quick Ticket:** Click bid/ask depth directly to trade, view live bid/ask imbalance, and use Market, Limit (GTC), Post-Only, FAK, FOK, Timed-FOK, Sweep, Scale-Entry, Green-Up (Cash Out / Free-Roll), and Auto Rules (Stop-Loss, Take-Profit, Trailing Stop, DripFeed).

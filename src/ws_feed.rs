@@ -268,6 +268,17 @@ impl MarketFeed {
             .map(|b| (b.best_bid(), b.best_ask(), b.mid()))
     }
 
+    /// Zero-allocation O(1) lookup returning `(best_bid, best_ask, mid, last_trade_price)`.
+    #[inline]
+    pub fn get_live_price(
+        &self,
+        asset_id: &str,
+    ) -> Option<(Option<f64>, Option<f64>, Option<f64>, Option<f64>)> {
+        self.books
+            .get(asset_id)
+            .map(|b| (b.best_bid(), b.best_ask(), b.mid(), b.last_trade_price))
+    }
+
     pub fn get_book_clone(&self, asset_id: &str) -> Option<FastOrderBook> {
         self.books.get(asset_id).map(|b| b.clone())
     }
@@ -321,10 +332,12 @@ async fn run_ws_loop(
 
                 // Re-subscribe all tracked assets immediately on connect
                 let initial: Vec<String> = subscribed.lock().iter().cloned().collect();
-                if !initial.is_empty() {
+                let mut sent_initial_sub = !initial.is_empty();
+                if sent_initial_sub {
                     let msg = json!({
                         "assets_ids": initial,
-                        "type": "market"
+                        "type": "market",
+                        "custom_feature_enabled": true
                     });
                     if let Err(e) = write.send(Message::Text(msg.to_string().into())).await {
                         warn!("Initial WS subscribe failed: {e}");
@@ -373,10 +386,20 @@ async fn run_ws_loop(
                         cmd_opt = cmd_rx.recv() => {
                             match cmd_opt {
                                 Some(FeedCmd::Subscribe(ids)) => {
-                                    let payload = json!({
-                                        "assets_ids": ids,
-                                        "operation": "subscribe"
-                                    });
+                                    let payload = if !sent_initial_sub {
+                                        sent_initial_sub = true;
+                                        json!({
+                                            "assets_ids": ids,
+                                            "type": "market",
+                                            "custom_feature_enabled": true
+                                        })
+                                    } else {
+                                        json!({
+                                            "assets_ids": ids,
+                                            "operation": "subscribe",
+                                            "custom_feature_enabled": true
+                                        })
+                                    };
                                     if let Err(e) = write.send(Message::Text(payload.to_string().into())).await {
                                         warn!("WS dynamic subscribe failed: {e}");
                                         break;
@@ -535,6 +558,11 @@ fn process_single_event(
                         FastOrderBook::new(asset_id.to_string(), market_id.to_string(), 0.01)
                     });
                     book.apply_delta(is_bid, price, size, ts_ms);
+                    let bb = parse_f64_field(ch, "best_bid");
+                    let ba = parse_f64_field(ch, "best_ask");
+                    if bb.is_some() || ba.is_some() {
+                        book.reconcile_top_of_book(bb, ba, ts_ms);
+                    }
                     touched.insert(asset_id.to_string());
                 }
             }
@@ -545,6 +573,19 @@ fn process_single_event(
                         view: book.to_top_view(),
                     });
                 }
+            }
+        }
+        "best_bid_ask" => {
+            let Some(asset_id) = v.get("asset_id").and_then(|x| x.as_str()) else {
+                return;
+            };
+            let bb = parse_f64_field(v, "best_bid");
+            let ba = parse_f64_field(v, "best_ask");
+            if let Some(mut book) = books.get_mut(asset_id)
+                && book.reconcile_top_of_book(bb, ba, ts_ms)
+            {
+                let view = book.to_top_view();
+                let _ = events_tx.send(FeedEvent::Book { view });
             }
         }
         "last_trade_price" => {

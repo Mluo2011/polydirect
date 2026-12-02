@@ -105,8 +105,10 @@ fn detect_crypto_coin(text_lower: &str) -> Option<&'static str> {
         Some("doge")
     } else if text_lower.contains("bnb-updown-") || has_word(text_lower, "bnb") {
         Some("bnb")
-    } else if text_lower.contains("hype-updown-") || has_word(text_lower, "hype") {
+    } else if text_lower.contains("hype-updown-") || text_lower.contains("hyperliquid") || has_word(text_lower, "hype") {
         Some("hype")
+    } else if text_lower.contains("zec-updown-") || text_lower.contains("zcash") || has_word(text_lower, "zec") {
+        Some("zec")
     } else {
         None
     }
@@ -169,6 +171,46 @@ pub fn extract_short_timeframe_info_raw(
         variant,
         slot_ts,
     })
+}
+
+/// Merge coarse CLOB `prices-history` anchors with granular executed trades from the slot,
+/// replacing sparse staircase points once live trades begin while keeping the latest price per second.
+pub fn merge_slot_share_history(coarse: Vec<PricePoint>, mut trades: Vec<PricePoint>) -> Vec<PricePoint> {
+    trades.sort_by_key(|p| p.t);
+    let mut deduped_trades: Vec<PricePoint> = Vec::with_capacity(trades.len());
+    for pt in trades {
+        if !pt.p.is_finite() || pt.p <= 0.0 || pt.p >= 1.0 {
+            continue;
+        }
+        if let Some(last) = deduped_trades.last_mut()
+            && last.t == pt.t
+        {
+            last.p = pt.p;
+        } else {
+            deduped_trades.push(pt);
+        }
+    }
+    if deduped_trades.is_empty() {
+        return coarse;
+    }
+    let first_trade_t = deduped_trades[0].t;
+    let mut merged: Vec<PricePoint> = coarse
+        .into_iter()
+        .filter(|p| p.t < first_trade_t && p.p.is_finite() && p.p > 0.0 && p.p < 1.0)
+        .collect();
+    merged.extend(deduped_trades);
+    merged.sort_by_key(|p| p.t);
+    let mut out: Vec<PricePoint> = Vec::with_capacity(merged.len());
+    for pt in merged {
+        if let Some(last) = out.last_mut()
+            && last.t == pt.t
+        {
+            last.p = pt.p;
+        } else {
+            out.push(pt);
+        }
+    }
+    out
 }
 
 pub fn parse_crypto_open_price_json(body: &str) -> Result<f64> {
@@ -865,6 +907,88 @@ impl MarketClient {
         self.fetch_price_history_url(&url).await
     }
 
+    /// Fetch executed trades for a short-timeframe slot from Data API v2 and normalize
+    /// them onto the active outcome token's timeline (1-second resolution).
+    pub async fn fetch_slot_trade_history(
+        &self,
+        condition_id: &str,
+        active_token_id: &str,
+        is_binary: bool,
+        start_ts: i64,
+    ) -> Result<Vec<PricePoint>> {
+        if condition_id.trim().is_empty() || active_token_id.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = format!(
+            "{}/v2/trades?condition={}&limit=200",
+            self.data_host(),
+            condition_id.trim()
+        );
+        let val: Value = self
+            .http
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        let arr = val
+            .get("data")
+            .and_then(|d| d.as_array())
+            .or_else(|| val.as_array());
+        let Some(rows) = arr else {
+            return Ok(Vec::new());
+        };
+
+        let mut pts = Vec::with_capacity(rows.len());
+        // API returns newest-first; iterate in reverse so chronological order holds within a second.
+        for tr in rows.iter().rev() {
+            let raw_t = tr
+                .get("timestamp")
+                .and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse().ok())));
+            let raw_p = tr
+                .get("price")
+                .and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok())));
+            let tok = tr
+                .get("token_id")
+                .or_else(|| tr.get("asset"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let (Some(mut t), Some(p)) = (raw_t, raw_p) else {
+                continue;
+            };
+            if t > 1_000_000_000_000 {
+                t /= 1000;
+            }
+            if t < start_ts {
+                continue;
+            }
+            let mapped = if tok == active_token_id {
+                p
+            } else if is_binary && !tok.is_empty() {
+                1.0 - p
+            } else {
+                continue;
+            };
+            if mapped.is_finite() && mapped > 0.0 && mapped < 1.0 {
+                pts.push(PricePoint { t, p: mapped });
+            }
+        }
+        pts.sort_by_key(|pt| pt.t);
+        let mut deduped: Vec<PricePoint> = Vec::with_capacity(pts.len());
+        for pt in pts {
+            if let Some(last) = deduped.last_mut()
+                && last.t == pt.t
+            {
+                last.p = pt.p;
+            } else {
+                deduped.push(pt);
+            }
+        }
+        Ok(deduped)
+    }
+
     /// Fetch top holders & recent whale trades via Polymarket Data API v2.
     pub async fn fetch_whale_flow(
         &self,
@@ -1208,8 +1332,7 @@ fn parse_gamma_market(v: &Value) -> Option<MarketSummary> {
 
     let event_start_time = v
         .get("eventStartTime")
-        .or_else(|| v.get("startDate"))
-        .or_else(|| first_ev.and_then(|ev| ev.get("startTime").or_else(|| ev.get("startDate"))))
+        .or_else(|| first_ev.and_then(|ev| ev.get("startTime")))
         .and_then(|x| x.as_str())
         .map(|s| s.to_string());
     let end_date = v
@@ -1467,6 +1590,25 @@ mod tests {
         assert_eq!(info15.chainlink_symbol, "xrp/usd");
         assert_eq!(info15.interval_mins, 15);
         assert_eq!(info15.variant, "fifteen");
+
+        let hype15 = extract_short_timeframe_info(&stub_market(
+            "hype-updown-15m-1796161500",
+            "Hyperliquid Up or Down - December 1, 4:45PM-5:00PM ET",
+        ))
+        .unwrap();
+        assert_eq!(hype15.coin, "hype");
+        assert_eq!(hype15.chainlink_symbol, "hype/usd");
+        assert_eq!(hype15.interval_mins, 15);
+        assert_eq!(hype15.slot_ts, Some(1_796_161_500));
+
+        let zec5 = extract_short_timeframe_info(&stub_market(
+            "zec-updown-5m-1796161500",
+            "Zcash Up or Down - December 1, 4:45PM-4:50PM ET",
+        ))
+        .unwrap();
+        assert_eq!(zec5.coin, "zec");
+        assert_eq!(zec5.chainlink_symbol, "zec/usd");
+        assert_eq!(zec5.interval_mins, 5);
     }
 
     #[test]
@@ -1475,5 +1617,27 @@ mod tests {
         assert!((parse_crypto_open_price_json(r#"{"openPrice":"3140.25"}"#).unwrap() - 3140.25).abs() < 1e-9);
         assert!(parse_crypto_open_price_json(r#"{"openPrice":0}"#).is_err());
         assert!(parse_crypto_open_price_json(r#"{"other":123}"#).is_err());
+    }
+
+    #[test]
+    fn merge_slot_share_history_replaces_coarse_gap_and_keeps_latest_per_second() {
+        let coarse = vec![
+            PricePoint { t: 100, p: 0.50 },
+            PricePoint { t: 160, p: 0.62 },
+            PricePoint { t: 220, p: 0.62 },
+        ];
+        let trades = vec![
+            PricePoint { t: 150, p: 0.55 },
+            PricePoint { t: 150, p: 0.58 },
+            PricePoint { t: 175, p: 0.72 },
+        ];
+        let merged = merge_slot_share_history(coarse, trades);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].t, 100);
+        assert!((merged[0].p - 0.50).abs() < 1e-9);
+        assert_eq!(merged[1].t, 150);
+        assert!((merged[1].p - 0.58).abs() < 1e-9);
+        assert_eq!(merged[2].t, 175);
+        assert!((merged[2].p - 0.72).abs() < 1e-9);
     }
 }
